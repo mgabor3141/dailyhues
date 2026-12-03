@@ -165,6 +165,7 @@ type chatResponse struct {
 			Content   string `json:"content"`
 			Reasoning string `json:"reasoning"`
 		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
@@ -250,9 +251,49 @@ func (a *Analyzer) saveDebugResponse(imageHash string, imageName string, imageSi
 	return nil
 }
 
+// maxRetryTokens caps the budget of the one retry when an answer came back
+// empty or truncated (see complete).
+const maxRetryTokens = 32768
+
 // complete sends one Chat Completions request and returns the assistant's
 // message content together with the raw response.
+//
+// A reasoning model can spend the whole max_tokens budget on its reasoning and
+// return empty content, or be cut off mid-answer with finish_reason "length".
+// The color answer is a few tokens and the call is cached for the day, so an
+// empty or truncated answer is retried once with twice the budget instead of
+// failing the request.
 func (a *Analyzer) complete(reqBody chatRequest) (string, *chatResponse, error) {
+	content, resp, err := a.completeOnce(reqBody)
+	if err != nil {
+		return "", resp, err
+	}
+
+	truncated := resp != nil && len(resp.Choices) > 0 && resp.Choices[0].FinishReason == "length"
+	if strings.TrimSpace(content) == "" || truncated {
+		retry := reqBody
+		retry.MaxTokens = reqBody.MaxTokens * 2
+		if retry.MaxTokens > maxRetryTokens {
+			retry.MaxTokens = maxRetryTokens
+		}
+		slog.Warn("AI answer was empty or truncated, retrying with a larger budget",
+			"model", a.model, "finishReason", resp.Choices[0].FinishReason,
+			"maxTokens", reqBody.MaxTokens, "retryMaxTokens", retry.MaxTokens)
+
+		content, resp, err = a.completeOnce(retry)
+		if err != nil {
+			return "", resp, err
+		}
+		if strings.TrimSpace(content) == "" {
+			return "", resp, fmt.Errorf("AI returned an empty answer (finish_reason %q)", resp.Choices[0].FinishReason)
+		}
+	}
+
+	return content, resp, nil
+}
+
+// completeOnce is one HTTP round trip, no retries.
+func (a *Analyzer) completeOnce(reqBody chatRequest) (string, *chatResponse, error) {
 	jsonData, err := json.Marshal(reqBody)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to marshal request: %w", err)
@@ -301,6 +342,16 @@ func (a *Analyzer) complete(reqBody chatRequest) (string, *chatResponse, error) 
 	return apiResp.Choices[0].Message.Content, &apiResp, nil
 }
 
+// maxTokens returns the call's token budget: the provider default, doubled
+// while AI_REASONING_EFFORT is set, because a thinking model spends part of
+// the budget on reasoning that never reaches the answer.
+func (a *Analyzer) maxTokens(base int) int {
+	if a.reasoning != "" {
+		return base * 2
+	}
+	return base
+}
+
 // reasoningFields returns the reasoning knobs this provider understands:
 // OpenRouter takes the `reasoning` object, everything else the plain
 // `reasoning_effort` field.
@@ -329,7 +380,7 @@ func (a *Analyzer) AnalyzeColors(imageData []byte, imageHash string, title strin
 		Model:           a.model,
 		Reasoning:       reasoningObj,
 		ReasoningEffort: effort,
-		MaxTokens:       4168,
+		MaxTokens:       a.maxTokens(8192),
 		Messages: []message{
 			{
 				Role: "user",
@@ -386,7 +437,7 @@ func (a *Analyzer) TranslateMetadata(title, copyright, language string) (*Transl
 		Model:           a.model,
 		Reasoning:       reasoningObj,
 		ReasoningEffort: effort,
-		MaxTokens:       1024,
+		MaxTokens:       a.maxTokens(2048),
 		Messages: []message{
 			{
 				Role: "user",
