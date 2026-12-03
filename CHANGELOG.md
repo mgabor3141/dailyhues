@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-03 — configurable AI provider
+
+### Added
+
+- **`AI_BASE_URL` and `AI_MODEL`** — the AI provider is now any OpenAI-compatible Chat Completions endpoint, not only OpenRouter. A self-hosted gateway (vLLM, LiteLLM, llama.cpp, the inference gateway) is configured with these two variables; the model must accept image input
+- **`AI_REASONING_EFFORT`** — optional `reasoning_effort` for providers that take it; OpenRouter keeps getting `reasoning:{enabled:true}`
+
+### Changed
+
+- **`AI_API_KEY`** is the new key variable; `OPENROUTER_API_KEY` still works as a fallback
+- **Timeouts raised** — the AI call may take up to 5 minutes and the server's write deadline is 6 minutes, so a slower local model (or a queued gateway) no longer ends the response at 60 seconds
+- Provider errors now name the configured host instead of always saying "OpenRouter"
+
 ## 2026-03-01 — v2 API
 
 ### Added

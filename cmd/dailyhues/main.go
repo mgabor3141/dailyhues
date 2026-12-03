@@ -23,16 +23,16 @@ const (
 
 // ColorTheme is the API response for both v1 and v2
 type ColorTheme struct {
-	StartDate     string                 `json:"startdate"`
-	FullStartDate string                 `json:"fullstartdate"`
-	EndDate       string                 `json:"enddate"`
-	Images        map[string]string      `json:"images"`
-	Colors        map[string]any `json:"colors"`
-	Title         string                 `json:"title"`
-	Description   string                 `json:"description,omitempty"`
-	Copyright     string                 `json:"copyright"`
-	CopyrightLink string                 `json:"copyright_link"`
-	CachedAt      string                 `json:"cached_at"`
+	StartDate     string            `json:"startdate"`
+	FullStartDate string            `json:"fullstartdate"`
+	EndDate       string            `json:"enddate"`
+	Images        map[string]string `json:"images"`
+	Colors        map[string]any    `json:"colors"`
+	Title         string            `json:"title"`
+	Description   string            `json:"description,omitempty"`
+	Copyright     string            `json:"copyright"`
+	CopyrightLink string            `json:"copyright_link"`
+	CachedAt      string            `json:"cached_at"`
 }
 
 // ErrorResponse represents an API error
@@ -65,10 +65,10 @@ type App struct {
 	aiAnalyzer       *ai.Analyzer
 
 	// Instance configuration — controls what v2 accepts
-	allowedRegions  []string // e.g., ["global", "en-US"]; first is the default
+	allowedRegions   []string // e.g., ["global", "en-US"]; first is the default
 	allowedLanguages []string // e.g., ["English"]; first is default; empty = no translation
-	defaultRegion   string
-	defaultLanguage string
+	defaultRegion    string
+	defaultLanguage  string
 }
 
 func main() {
@@ -84,12 +84,29 @@ func main() {
 	}
 	slog.Info("Using cache directory", "dir", cacheDataDir)
 
-	// Get OpenRouter API key from environment
-	apiKey := os.Getenv("OPENROUTER_API_KEY")
+	// AI provider configuration. Any OpenAI-compatible Chat Completions endpoint
+	// works: OpenRouter by default, or a self-hosted gateway via AI_BASE_URL.
+	apiKey := os.Getenv("AI_API_KEY")
 	if apiKey == "" {
-		slog.Error("OPENROUTER_API_KEY environment variable is required")
+		// Backwards compatibility with the pre-configurable provider
+		apiKey = os.Getenv("OPENROUTER_API_KEY")
+	}
+	if apiKey == "" {
+		slog.Error("AI_API_KEY environment variable is required (OPENROUTER_API_KEY is still accepted)")
 		os.Exit(1)
 	}
+
+	aiConfig := ai.Config{
+		BaseURL:         os.Getenv("AI_BASE_URL"),
+		APIKey:          apiKey,
+		Model:           os.Getenv("AI_MODEL"),
+		ReasoningEffort: os.Getenv("AI_REASONING_EFFORT"),
+	}
+	slog.Info("AI provider configuration",
+		"baseURL", firstNonEmpty(aiConfig.BaseURL, "https://openrouter.ai/api/v1"),
+		"model", firstNonEmpty(aiConfig.Model, "anthropic/claude-sonnet-4.5"),
+		"reasoningEffort", aiConfig.ReasoningEffort,
+	)
 
 	// Parse instance configuration
 	allowedRegions := parseCSVEnv("ALLOWED_REGIONS", "global")
@@ -149,7 +166,7 @@ func main() {
 		analysisCache:    analysisCache,
 		translationCache: translationCache,
 		bingClient:       bing.NewClient("en-US"),
-		aiAnalyzer:       ai.NewAnalyzer(apiKey),
+		aiAnalyzer:       ai.NewAnalyzer(aiConfig),
 		allowedRegions:   allowedRegions,
 		allowedLanguages: allowedLanguages,
 		defaultRegion:    allowedRegions[0],
@@ -180,9 +197,11 @@ Endpoints:
 `, port, app.defaultRegion, app.defaultLanguage))
 
 	server := &http.Server{
-		Addr:         ":" + port,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 60 * time.Second,
+		Addr:        ":" + port,
+		ReadTimeout: 15 * time.Second,
+		// The first request of the day waits on the AI call (up to 5 minutes),
+		// so the write deadline has to outlast it.
+		WriteTimeout: 6 * time.Minute,
 		IdleTimeout:  60 * time.Second,
 	}
 
@@ -547,6 +566,15 @@ func (app *App) validateLanguage(param string) (string, error) {
 
 // parseCSVEnv reads a comma-separated env var, trims whitespace, returns
 // the fallback slice if the var is unset or empty.
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func parseCSVEnv(key, fallback string) []string {
 	raw := os.Getenv(key)
 	if raw == "" {

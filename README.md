@@ -16,7 +16,7 @@ Use the API to get today's wallpaper and a matching color gradient. The palette 
 curl https://dailyhues.up.railway.app/api/v2/colors
 ```
 
-The first request of the day takes about 30 seconds (downloads the wallpaper from Bing and asks AI for colors). Subsequent requests are instant (cached until the next hour boundary).
+The first request of the day takes a while (downloads the wallpaper from Bing, then one vision call for colors and one text call for the translation). Subsequent requests are instant (cached until the next hour boundary).
 
 With the response data, you can:
   - Download the wallpaper for your screen size
@@ -87,7 +87,10 @@ Configure your instance with environment variables (see [`.env.example`](.env.ex
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OPENROUTER_API_KEY` | *(required)* | [OpenRouter](https://openrouter.ai/) API key for AI color analysis and translation |
+| `AI_API_KEY` | *(required)* | API key for the AI provider, sent as the bearer token. `OPENROUTER_API_KEY` is still accepted as a fallback. |
+| `AI_BASE_URL` | `https://openrouter.ai/api/v1` | Any OpenAI-compatible Chat Completions root, without `/chat/completions`. Point it at a self-hosted gateway to keep inference in-house. The model there must accept image input. |
+| `AI_MODEL` | `anthropic/claude-sonnet-4.5` | Model id or alias to request (e.g. `default` on an alias-following gateway). |
+| `AI_REASONING_EFFORT` | *(unset)* | Optional `reasoning_effort` (`low`, `medium`, `high`, ...). Unset lets the provider decide. OpenRouter gets `reasoning:{enabled:true}` instead. |
 | `ALLOWED_REGIONS` | `global` | Comma-separated list of regions the API accepts. `global` picks the most common wallpaper across all Bing markets. Locale codes like `en-US`, `ja-JP` fetch that market's wallpaper. First value is the default. |
 | `ALLOWED_LANGUAGES` | `English` | Comma-separated list of languages for AI translation. First value is the default. Leave empty to disable translation. |
 | `PORT` | `8080` | Server port |
@@ -102,17 +105,31 @@ Configure your instance with environment variables (see [`.env.example`](.env.ex
 ```bash
 docker build -t dailyhues .
 docker run -p 8080:8080 \
-  -e OPENROUTER_API_KEY=your_key \
+  -e AI_API_KEY=your_key \
+  -e AI_BASE_URL=https://openrouter.ai/api/v1 \
+  -e AI_MODEL=anthropic/claude-sonnet-4.5 \
   -e ALLOWED_REGIONS=global \
   -e ALLOWED_LANGUAGES=English \
   dailyhues
 ```
 
+The AI provider is plain Chat Completions, so a self-hosted OpenAI-compatible endpoint works without code changes:
+
+```bash
+docker run -p 8080:8080 \
+  -e AI_API_KEY=my-gateway-key \
+  -e AI_BASE_URL=https://inference.example.com/v1 \
+  -e AI_MODEL=default \
+  dailyhues
+```
+
+Note that the first request of a day waits on the AI calls (a vision analysis plus a translation), so the app allows a request up to 5 minutes and the HTTP write deadline is 6 minutes.
+
 ### Local Development
 
 Uses [devenv.sh](https://devenv.sh/) for development dependencies.
 
-1. Copy `.env.example` to `.env` and add your OpenRouter API key
+1. Copy `.env.example` to `.env` and add your AI provider key
 2. Run the server:
 ```bash
 dev

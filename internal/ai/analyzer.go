@@ -19,10 +19,20 @@ import (
 )
 
 const (
-	openRouterURL       = "https://openrouter.ai/api/v1/chat/completions"
-	claudeModel         = "anthropic/claude-sonnet-4.5"
-	translationModel    = "anthropic/claude-sonnet-4.5"
-	aiRequestTimeout    = 60 * time.Second
+	// defaultBaseURL is OpenRouter's OpenAI-compatible root. Any provider that
+	// serves POST {base}/chat/completions with a bearer key works instead:
+	// set AI_BASE_URL to something like https://inference.example.com/v1.
+	defaultBaseURL = "https://openrouter.ai/api/v1"
+	// defaultModel is only sensible for defaultBaseURL; a self-hosted provider
+	// needs its own model id or alias (e.g. "default" on the inference gateway).
+	defaultModel = "anthropic/claude-sonnet-4.5"
+
+	// aiRequestTimeout is one Chat Completions call. A self-hosted engine can
+	// spend a while on the answer: the color analysis prompt yields a few
+	// hundred to a couple of thousand tokens including reasoning, and a shared
+	// gateway may queue the request behind someone else's work first.
+	aiRequestTimeout = 5 * time.Minute
+
 	colorAnalysisPrompt = `You are a professional UI/UX designer and artist with a strong background in color theory and accessibility guidelines. You are working on the theme for a desktop window manager, and need to design a gradient for when the attached image is set as the desktop wallpaper. Please design a gradient that will work well as the color for the focused window's border!
 
 - Think about the mood of the image and how you can use the UI colors to enhance it.
@@ -56,28 +66,77 @@ type TranslationResult struct {
 	Description string `json:"description"`
 }
 
+// Config is the OpenAI-compatible provider the analyzer talks to.
+//
+// Everything is plain Chat Completions: a bearer key in Authorization, one
+// user message, a JSON answer. OpenRouter and self-hosted gateways (the
+// inference gateway in front of vLLM, LiteLLM, Ollama's OpenAI surface)
+// all accept this, so switching providers is a config change, not a code one.
+type Config struct {
+	// BaseURL is the provider root, without /chat/completions.
+	// Default: https://openrouter.ai/api/v1
+	BaseURL string
+	// APIKey is sent as the bearer token. Required.
+	APIKey string
+	// Model is the model id or alias to request.
+	// Default: anthropic/claude-sonnet-4.5
+	Model string
+	// ReasoningEffort sets the `reasoning_effort` field ("low", "medium",
+	// "high", ...). Empty leaves it unset, so the provider decides.
+	ReasoningEffort string
+}
+
 // Analyzer handles AI-powered color analysis of images
 type Analyzer struct {
+	baseURL    string
 	apiKey     string
+	model      string
+	reasoning  string
 	httpClient *http.Client
 }
 
 // NewAnalyzer creates a new AI analyzer
-func NewAnalyzer(apiKey string) *Analyzer {
+func NewAnalyzer(cfg Config) *Analyzer {
+	baseURL := strings.TrimRight(cfg.BaseURL, "/")
+	if baseURL == "" {
+		baseURL = defaultBaseURL
+	}
+	model := cfg.Model
+	if model == "" {
+		model = defaultModel
+	}
+
 	return &Analyzer{
-		apiKey: apiKey,
+		baseURL:   baseURL,
+		apiKey:    cfg.APIKey,
+		model:     model,
+		reasoning: cfg.ReasoningEffort,
 		httpClient: &http.Client{
 			Timeout: aiRequestTimeout,
 		},
 	}
 }
 
-// openRouterRequest represents the request format for OpenRouter API
-type openRouterRequest struct {
-	Model     string    `json:"model"`
-	Reasoning reasoning `json:"reasoning,omitempty"`
-	Messages  []message `json:"messages"`
-	MaxTokens int       `json:"max_tokens"`
+// providerName is the base URL's host, for error messages.
+func (a *Analyzer) providerName() string {
+	if i := strings.Index(a.baseURL, "://"); i >= 0 {
+		return a.baseURL[i+3:]
+	}
+	return a.baseURL
+}
+
+func (a *Analyzer) isOpenRouter() bool {
+	return strings.Contains(a.baseURL, "openrouter.ai")
+}
+
+// chatRequest is a Chat Completions request body. It is OpenAI-shaped, with
+// OpenRouter's optional `reasoning` object added only when talking to OpenRouter.
+type chatRequest struct {
+	Model           string     `json:"model"`
+	Reasoning       *reasoning `json:"reasoning,omitempty"`
+	ReasoningEffort string     `json:"reasoning_effort,omitempty"`
+	Messages        []message  `json:"messages"`
+	MaxTokens       int        `json:"max_tokens,omitempty"`
 }
 
 type reasoning struct {
@@ -99,8 +158,8 @@ type imageURL struct {
 	URL string `json:"url"`
 }
 
-// openRouterResponse represents the response from OpenRouter API
-type openRouterResponse struct {
+// chatResponse represents a Chat Completions response
+type chatResponse struct {
 	Choices []struct {
 		Message struct {
 			Content   string `json:"content"`
@@ -120,19 +179,20 @@ type openRouterResponse struct {
 
 // debugResponse contains the full debug information for an AI call
 type debugResponse struct {
-	Timestamp    string                 `json:"timestamp"`
-	ImageHash    string                 `json:"image_hash"`
-	ImageName    string                 `json:"image_name"`
-	ImageSize    int                    `json:"image_size_bytes"`
-	Model        string                 `json:"model"`
-	Content      string                 `json:"content"`
+	Timestamp    string         `json:"timestamp"`
+	ImageHash    string         `json:"image_hash"`
+	ImageName    string         `json:"image_name"`
+	ImageSize    int            `json:"image_size_bytes"`
+	Model        string         `json:"model"`
+	Provider     string         `json:"provider"`
+	Content      string         `json:"content"`
 	ParsedColors map[string]any `json:"parsed_colors"`
-	Usage        map[string]int         `json:"usage,omitempty"`
-	RawResponse  *openRouterResponse    `json:"raw_response"`
+	Usage        map[string]int `json:"usage,omitempty"`
+	RawResponse  *chatResponse  `json:"raw_response"`
 }
 
 // saveDebugResponse saves the AI response to a debug file
-func (a *Analyzer) saveDebugResponse(imageHash string, imageName string, imageSize int, apiResp *openRouterResponse, colors map[string]any) error {
+func (a *Analyzer) saveDebugResponse(imageHash string, imageName string, imageSize int, apiResp *chatResponse, colors map[string]any) error {
 	// Only save debug responses if explicitly enabled
 	if os.Getenv("DEBUG_AI_RESPONSES") != "true" {
 		return nil
@@ -151,7 +211,8 @@ func (a *Analyzer) saveDebugResponse(imageHash string, imageName string, imageSi
 		ImageHash:    imageHash,
 		ImageName:    imageName,
 		ImageSize:    imageSize,
-		Model:        claudeModel,
+		Model:        a.model,
+		Provider:     a.providerName(),
 		ParsedColors: colors,
 		RawResponse:  apiResp,
 	}
@@ -189,7 +250,68 @@ func (a *Analyzer) saveDebugResponse(imageHash string, imageName string, imageSi
 	return nil
 }
 
-// AnalyzeColors sends an image to Claude via OpenRouter for color analysis
+// complete sends one Chat Completions request and returns the assistant's
+// message content together with the raw response.
+func (a *Analyzer) complete(reqBody chatRequest) (string, *chatResponse, error) {
+	jsonData, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to marshal request: %w", err)
+	}
+
+	req, err := http.NewRequest("POST", a.baseURL+"/chat/completions", bytes.NewBuffer(jsonData))
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+a.apiKey)
+	if a.isOpenRouter() {
+		req.Header.Set("HTTP-Referer", "https://github.com/mgabor3141/dailyhues")
+		req.Header.Set("X-Title", "dailyhues")
+	}
+
+	resp, err := a.httpClient.Do(req)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to send request to %s: %w", a.providerName(), err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", nil, fmt.Errorf("failed to read response: %w", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return "", nil, fmt.Errorf("%s returned status %d: %s", a.providerName(), resp.StatusCode, string(body))
+	}
+
+	var apiResp chatResponse
+	if err := json.Unmarshal(body, &apiResp); err != nil {
+		return "", nil, fmt.Errorf("failed to parse response: %w", err)
+	}
+
+	if apiResp.Error != nil {
+		return "", nil, fmt.Errorf("%s API error: %s (code: %s)", a.providerName(), apiResp.Error.Message, apiResp.Error.Code)
+	}
+
+	if len(apiResp.Choices) == 0 {
+		return "", &apiResp, fmt.Errorf("no response from AI model")
+	}
+
+	return apiResp.Choices[0].Message.Content, &apiResp, nil
+}
+
+// reasoningFields returns the reasoning knobs this provider understands:
+// OpenRouter takes the `reasoning` object, everything else the plain
+// `reasoning_effort` field.
+func (a *Analyzer) reasoningFields() (*reasoning, string) {
+	if a.isOpenRouter() {
+		return &reasoning{Enabled: true}, ""
+	}
+	return nil, a.reasoning
+}
+
+// AnalyzeColors sends an image to the provider's vision model for color analysis
 // Returns a map of named hex color codes suitable for theming
 func (a *Analyzer) AnalyzeColors(imageData []byte, imageHash string, title string, copyright string) (map[string]any, error) {
 	// Resize image to reduce token count
@@ -201,13 +323,13 @@ func (a *Analyzer) AnalyzeColors(imageData []byte, imageHash string, title strin
 	// Encode image as base64
 	base64Image := base64.StdEncoding.EncodeToString(resizedImage)
 
-	// Construct the request
-	reqBody := openRouterRequest{
-		Model: claudeModel,
-		Reasoning: reasoning{
-			Enabled: true,
-		},
-		MaxTokens: 4168,
+	reasoningObj, effort := a.reasoningFields()
+
+	reqBody := chatRequest{
+		Model:           a.model,
+		Reasoning:       reasoningObj,
+		ReasoningEffort: effort,
+		MaxTokens:       4168,
 		Messages: []message{
 			{
 				Role: "user",
@@ -227,59 +349,10 @@ func (a *Analyzer) AnalyzeColors(imageData []byte, imageHash string, title strin
 		},
 	}
 
-	// Marshal request to JSON
-	jsonData, err := json.Marshal(reqBody)
+	content, apiResp, err := a.complete(reqBody)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
+		return nil, err
 	}
-
-	// Create HTTP request
-	req, err := http.NewRequest("POST", openRouterURL, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	// Set headers
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+a.apiKey)
-	req.Header.Set("HTTP-Referer", "https://github.com/mgabor3141/dailyhues")
-	req.Header.Set("X-Title", "dailyhues")
-
-	// Make the request
-	resp, err := a.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to send request to OpenRouter: %w", err)
-	}
-	defer resp.Body.Close()
-
-	// Read response body
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
-	}
-
-	// Check for HTTP errors
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("OpenRouter API returned status %d: %s", resp.StatusCode, string(body))
-	}
-
-	// Parse response
-	var apiResp openRouterResponse
-	if err := json.Unmarshal(body, &apiResp); err != nil {
-		return nil, fmt.Errorf("failed to parse response: %w", err)
-	}
-
-	// Check for API errors
-	if apiResp.Error != nil {
-		return nil, fmt.Errorf("OpenRouter API error: %s (code: %s)", apiResp.Error.Message, apiResp.Error.Code)
-	}
-
-	// Extract content from response
-	if len(apiResp.Choices) == 0 {
-		return nil, fmt.Errorf("no response from AI model")
-	}
-
-	content := apiResp.Choices[0].Message.Content
 
 	// Parse the color array from the response
 	colors, err := a.parseColorsFromResponse(content)
@@ -294,7 +367,7 @@ func (a *Analyzer) AnalyzeColors(imageData []byte, imageHash string, title strin
 	}
 
 	// Save debug response (log error but don't fail the request)
-	if debugErr := a.saveDebugResponse(imageHash, title, len(imageData), &apiResp, colors); debugErr != nil {
+	if debugErr := a.saveDebugResponse(imageHash, title, len(imageData), apiResp, colors); debugErr != nil {
 		slog.Error("Warning: Failed to save debug response", "error", debugErr)
 	}
 
@@ -307,9 +380,13 @@ func (a *Analyzer) AnalyzeColors(imageData []byte, imageHash string, title strin
 func (a *Analyzer) TranslateMetadata(title, copyright, language string) (*TranslationResult, error) {
 	promptText := fmt.Sprintf(translationPrompt, language, title, copyright)
 
-	reqBody := openRouterRequest{
-		Model:     translationModel,
-		MaxTokens: 1024,
+	reasoningObj, effort := a.reasoningFields()
+
+	reqBody := chatRequest{
+		Model:           a.model,
+		Reasoning:       reasoningObj,
+		ReasoningEffort: effort,
+		MaxTokens:       1024,
 		Messages: []message{
 			{
 				Role: "user",
@@ -323,50 +400,10 @@ func (a *Analyzer) TranslateMetadata(title, copyright, language string) (*Transl
 		},
 	}
 
-	jsonData, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
-	}
-
-	req, err := http.NewRequest("POST", openRouterURL, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
-	}
-
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+a.apiKey)
-	req.Header.Set("HTTP-Referer", "https://github.com/mgabor3141/dailyhues")
-	req.Header.Set("X-Title", "dailyhues")
-
-	resp, err := a.httpClient.Do(req)
+	content, _, err := a.complete(reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send translation request: %w", err)
 	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("OpenRouter API returned status %d: %s", resp.StatusCode, string(body))
-	}
-
-	var apiResp openRouterResponse
-	if err := json.Unmarshal(body, &apiResp); err != nil {
-		return nil, fmt.Errorf("failed to parse response: %w", err)
-	}
-
-	if apiResp.Error != nil {
-		return nil, fmt.Errorf("OpenRouter API error: %s (code: %s)", apiResp.Error.Message, apiResp.Error.Code)
-	}
-
-	if len(apiResp.Choices) == 0 {
-		return nil, fmt.Errorf("no response from AI model")
-	}
-
-	content := apiResp.Choices[0].Message.Content
 
 	// Parse the JSON response
 	parsed, err := a.parseColorsFromResponse(content)

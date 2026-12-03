@@ -11,6 +11,7 @@ devenv.local.yaml
 
 # Go
 bin/
+/out
 *.exe
 *.exe~
 *.dll
